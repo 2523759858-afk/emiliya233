@@ -2181,6 +2181,29 @@ html[data-theme="dark"] .bond-thought{
   letter-spacing:.06em;
 }
 .undo-btn:hover{color:var(--neon)}
+/* ============================================================
+   记忆 v2：AI 剧情回顾 / 事件卡展开
+   ============================================================ */
+.sum-head{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  margin:2px 0 10px;
+  font-size:9px;line-height:1.7;color:var(--ink-3);
+}
+.sum-head .mini-btn{float:none;margin:0;flex:0 0 auto}
+.mem-count{margin:0 0 8px;font-size:9px;color:var(--ink-3)}
+.mem-more{
+  display:inline-block;margin-top:7px;padding:0;
+  border:none;background:none;cursor:pointer;
+  font-size:9px;color:var(--neon);letter-spacing:.04em;
+}
+.mem-more:hover{text-decoration:underline}
+.mem-text{
+  margin:7px 0 0;padding:8px 10px;
+  border-left:2px solid var(--line-2);
+  background:var(--surface-2);
+  font-size:10px;line-height:1.9;color:var(--ink-2);
+  white-space:pre-wrap;
+}
 </style>
 </head>
 <body>
@@ -3014,8 +3037,12 @@ html[data-theme="dark"] .bond-thought{
 
   /* 战力评估：不是伤害数值，只是一个给玩家看的综合刻度
      评级 + 咒具等级 + 术式数量 + 领域 */
+  /* 战力评估：地板值直接取评级的 HP 上限（÷10），
+     档与档之间的差距跟游戏里的真实天花板一致；
+     术式、咒具、领域按百分比加成，不会出现"靠装备越级"。 */
   JJK.powerScore = function (state) {
-    var base = JJK.rankOf(state.grade || '无') * 100;
+    var g = state.grade || '无';
+    var base = Math.round(JJK.capForGrade(g) / 10);
 
     var eq = state.equip || {};
     var eqCount = 0, eqRank = 0;
@@ -3027,15 +3054,18 @@ html[data-theme="dark"] .bond-thought{
     });
 
     var techs = (state.techniques || []).length;
-    var domain = state.domain ? 1 : 0;
+    var hasDomain = state.domain ? 1 : 0;
 
-    var score = base + eqCount * 15 + eqRank * 12 + techs * 25 + domain * 200;
+    var pct = 0.03 * eqCount + 0.02 * eqRank + 0.05 * techs + 0.5 * hasDomain;
+    var score = Math.round(base * (1 + pct));
+
     return {
-      score: Math.round(score),
+      score: score,
       base: base,
-      equip: eqCount * 15 + eqRank * 12,
-      tech: techs * 25,
-      domain: domain * 200
+      pct: Math.round(pct * 100),
+      equip: Math.round(base * (0.03 * eqCount + 0.02 * eqRank)),
+      tech: Math.round(base * 0.05 * techs),
+      domain: Math.round(base * 0.5 * hasDomain)
     };
   };
 
@@ -3103,9 +3133,10 @@ html[data-theme="dark"] .bond-thought{
     memory:    20000, /* 记忆卡最多多少条 */
     log:       600,   /* 日志最多多少条 */
     renderLog: 40,    /* 屏幕上一次显示多少条 */
-    recentFull: 60,   /* 最近多少轮保留原文 */
+    recentFull: 600,  /* 最近多少轮保留原文（按 1M 上下文标准；所有记忆窗口都用它） */
+    recapStep: 10,    /* AI 剧情回顾每次覆盖多少轮（与摘要块同步） */
     saveCards: 3000,  /* 存档里最多带多少张事件卡（localStorage 容量） */
-    userPrompt: 200000 /* 每轮提示词的字数硬预算 */
+    userPrompt: 800000 /* 每轮提示词的字数硬预算（1M token 上下文，留足余量） */
   };
 
   /* ---- 屏幕 id 清单（和 main.html 对应） ---- */
@@ -3211,7 +3242,7 @@ html[data-theme="dark"] .bond-thought{
       /* 记忆：三层 */
       memoryEntries: [],   /* 经历层：事件卡 */
       facts: [],           /* 事实层：带时间戳的变更流水 */
-      summaries: { short: [], mid: [], long: [] },  /* 摘要层 */
+      summaries: { short: [], mid: [], long: [], recaps: [], recapTo: 0 },  /* 摘要层 + AI 剧情回顾 */
 
       /* 读档接续 */
       lastScene: null,   /* { period, clock, location, narrative, npcsPresent, pendingAction } */
@@ -4621,7 +4652,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     var events = arr(e.events).filter(function (x) { return typeof x === 'string' && x.trim(); })
       .map(function (x) { return x.trim().slice(0, 120); }).slice(0, 6);
 
-    var text = String(narrative || '').replace(/\s+/g, ' ').slice(0, 1200);
+    var text = String(narrative || '').replace(/\s+/g, ' ').slice(0, 2000);
 
     return {
       period: JJK.str(e.period, 40) || state.period || '',
@@ -4778,10 +4809,13 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
   /* ============================================================
      四、摘要层
      ------------------------------------------------------------
-     原则：最近 30 轮保留全文，不做任何压缩。
+     原则：最近 recentFull 轮（默认 300）保留全文，不做任何压缩。
            只有滑出窗口的旧内容，才每 10 轮压一次。
      ============================================================ */
-  var RECENT_FULL = 30;
+  /* 窗口大小统一读 LIMITS.recentFull（prompt 的 recentBlock 用同一个值） */
+  function recentFull() {
+    return (JJK.LIMITS && JJK.LIMITS.recentFull) || 30;
+  }
 
   function pushSummary(state, level, item) {
     if (!state.summaries) state.summaries = { short: [], mid: [], long: [] };
@@ -4797,11 +4831,12 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     if (!state.summaries) state.summaries = { short: [], mid: [], long: [] };
 
     /* 窗口内：原文全留，不压 */
-    if (turn <= RECENT_FULL) return;
+    var rf = recentFull();
+    if (turn <= rf) return;
     if (turn % 10 !== 0) return;
 
     var from = (state.summaries.lastShortTo || 0) + 1;
-    var to = turn - RECENT_FULL;
+    var to = turn - rf;
     if (to < from) return;
 
     var cards = (state.memoryEntries || []).filter(function (c) {
@@ -4843,78 +4878,153 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
 
   /* ============================================================
      五、检索（打分）
+     ------------------------------------------------------------
+     命中信号：在场/提到的人物、地点（含模糊匹配）、标签、
+               与玩家行动共享的关键词、重要度、新近度、被想起次数。
      ============================================================ */
-  function scoreCard(card, ctx) {
+
+  /* 常见虚词，抽关键词时跳过 */
+  var STOP_CHARS = '的了是在我你他她它们这那一个和就也不都又很到说要去来有没与及被把让给从对为以于啊吧呢吗着过地得而之其或但并更最很想样些么哪谁';
+
+  /* 从一句话里抽 2 字词（中文）+ 英文/数字 token，用于匹配旧事 */
+  function keywordsOf(text) {
+    var s = String(text || '').toLowerCase();
+    var segs = s.split(/[^\u4e00-\u9fa5a-z0-9]+/);
+    var seen = {}, out = [];
+    for (var i = 0; i < segs.length; i++) {
+      var seg = segs[i];
+      if (!seg) continue;
+
+      if (/^[a-z0-9]+$/.test(seg)) {
+        if (seg.length >= 2 && !seen[seg]) { seen[seg] = 1; out.push(seg); }
+        continue;
+      }
+
+      for (var j = 0; j < seg.length - 1; j++) {
+        var g = seg.slice(j, j + 2);
+        if (STOP_CHARS.indexOf(g.charAt(0)) >= 0 || STOP_CHARS.indexOf(g.charAt(1)) >= 0) continue;
+        if (!seen[g]) { seen[g] = 1; out.push(g); }
+      }
+    }
+    return out.slice(0, 80);
+  }
+
+  /* 给一张卡打分；why 传数组时顺便记录得分原因（explain 用） */
+  function scoreCard(card, ctx, why) {
     var s = 0;
+    why = why || [];
 
     var npcs = card.npcs || [];
     for (var i = 0; i < npcs.length; i++) {
-      if (ctx.npcs.indexOf(npcs[i]) >= 0) s += 3;
-      else if (ctx.action.indexOf(npcs[i]) >= 0) s += 3;
+      if (ctx.npcs.indexOf(npcs[i]) >= 0) { s += 3; why.push('人物+' + npcs[i]); }
+      else if (ctx.action.indexOf(npcs[i]) >= 0) { s += 3; why.push('提到+' + npcs[i]); }
     }
 
-    if (card.location && card.location === ctx.location) s += 2;
-    else if (card.location && ctx.action.indexOf(card.location) >= 0) s += 1.5;
+    if (card.location && ctx.location) {
+      if (card.location === ctx.location) { s += 2; why.push('地点'); }
+      else if (card.location.indexOf(ctx.location) >= 0 || ctx.location.indexOf(card.location) >= 0) {
+        s += 1.6; why.push('地点相近');
+      } else if (ctx.action.indexOf(card.location) >= 0) { s += 1.5; why.push('地点(提到)'); }
+    } else if (card.location && ctx.action.indexOf(card.location) >= 0) {
+      s += 1.5; why.push('地点(提到)');
+    }
 
     var tags = card.tags || [];
     for (var j = 0; j < tags.length; j++) {
-      if (ctx.tags.indexOf(tags[j]) >= 0 || ctx.action.indexOf(tags[j]) >= 0) s += 2;
+      if (ctx.tags.indexOf(tags[j]) >= 0 || ctx.action.indexOf(tags[j]) >= 0) {
+        s += 2; why.push('标签+' + tags[j]);
+      }
+    }
+
+    /* 与玩家行动共享的 2 字词（人名、地名之外的内容词） */
+    if (ctx.keywords && ctx.keywords.length) {
+      var hay = (card.events || []).join(' ') + ' ' + (card.tags || []).join(' ') + ' ' +
+                (card.text || '') + ' ' + (card.npcs || []).join(' ') + ' ' + (card.location || '');
+      hay = hay.toLowerCase();
+      var hitList = [];
+      for (var kw = 0; kw < ctx.keywords.length; kw++) {
+        if (hay.indexOf(ctx.keywords[kw]) >= 0) hitList.push(ctx.keywords[kw]);
+      }
+      if (hitList.length) {
+        s += Math.min(4, hitList.length * 0.6);
+        why.push('关键词×' + hitList.length + '(' + hitList.slice(0, 3).join('') + ')');
+      }
     }
 
     var imp = card.importance || 2;
     s += imp * 1.5;
+    why.push('重要度' + imp);
 
     /* 时间：重要的事衰减慢 */
     var age = Math.max(0, ctx.turn - (card.turn || 0));
     var decay = Math.max(0, 20 - age / 40);
-    s += decay * (0.5 + imp / 10);
+    if (decay > 0) {
+      s += decay * (0.5 + imp / 10);
+      why.push('新近');
+    }
 
     /* 被反复想起的，加权 */
     s += (card.hits || 0) * 0.8;
+    if (card.hits) why.push('被想起' + card.hits);
 
     /* 性价比：同样分，短的优先 */
     var len = (card.text || '').length || 60;
     return s / (0.7 + len / 400);
   }
 
-  function recall(state, action, budget) {
-    var cards = state.memoryEntries || [];
-    if (!cards.length) return '';
+  function buildCtx(state, action) {
+    var rel = state.relations || {};
+    var present = Object.keys(rel).filter(function (n) {
+      return rel[n] && rel[n].status === '在场' && rel[n].alive !== false;
+    });
+    var tags = [];
+    try {
+      var t = JJK.timelineState(state);
+      (t.now || []).forEach(function (e) { tags.push(e.title); });
+    } catch (e) { /* 忽略 */ }
 
     var act = String(action || '');
-    var rel = state.relations || {};
-
-    var present = Object.keys(rel).filter(function (n) { return rel[n] && rel[n].status === '在场'; });
-
-    var ctx = {
+    return {
       action: act,
       npcs: present,
       location: state.location || '',
-      tags: [],
+      tags: tags,
+      keywords: keywordsOf(act),
       turn: state.turn || 0
     };
+  }
 
-    /* 标签来源：地点 + 当前时间线节点名 */
-    try {
-      var t = JJK.timelineState(state);
-      (t.now || []).forEach(function (e) { ctx.tags.push(e.title); });
-    } catch (e) { /* 忽略 */ }
+  function recall(state, action, budget, maxCards) {
+    var cards = state.memoryEntries || [];
+    if (!cards.length) return '';
 
+    var ctx = buildCtx(state, action);
     var scored = cards.map(function (c) {
       return { c: c, s: scoreCard(c, ctx) };
     }).sort(function (a, b) { return b.s - a.s; });
 
     var out = '';
     var used = 0;
-    var max = budget || 3000;
+    var max = budget || 50000;
+    var limit = maxCards || 40;
+    var picked = 0;
+    var rf = recentFull();
 
     for (var k = 0; k < scored.length; k++) {
       var card = scored[k].c;
-      if (card.turn > ctx.turn - RECENT_FULL) continue;   /* 窗口内由「最近剧情」负责，这里不重复 */
+      if (card.turn > ctx.turn - rf) continue;   /* 窗口内由「最近剧情」负责，这里不重复 */
+      if (picked >= limit) break;
 
       var line = '· [' + (card.period || '?') + (card.clock ? ' ' + card.clock : '') + '｜' +
         (card.location || '?') + '] ' + (card.events || []).join('；') +
         ((card.npcs && card.npcs.length) ? '（' + card.npcs.join('、') + '）' : '');
+
+      /* 附一段原文摘要，让旧事不只是干巴巴的事件标题 */
+      var excerpt = String(card.text || '').replace(/\s+/g, ' ').trim();
+      if (excerpt) {
+        excerpt = excerpt.replace(/^你：\s*/, '');
+        line += '\n  ¶ ' + excerpt.slice(0, 220);
+      }
 
       var stale = staleOf(state, card);
       if (stale.length) {
@@ -4924,6 +5034,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       if (used + line.length > max) break;
       out += line + '\n';
       used += line.length;
+      picked++;
 
       if (!card.hits) card.hits = 0;
       card.hits++;
@@ -4932,60 +5043,24 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     return out.trim();
   }
 
-  /* ============================================================
-     五之二、检索调试：返回打分明细
-     ============================================================ */
-  function buildCtx(state, action) {
-    var rel = state.relations || {};
-    var present = Object.keys(rel).filter(function (n) { return rel[n] && rel[n].status === '在场'; });
-    var tags = [];
-    try {
-      var t = JJK.timelineState(state);
-      (t.now || []).forEach(function (e) { tags.push(e.title); });
-    } catch (e) { /* 忽略 */ }
-
-    return {
-      action: String(action || ''),
-      npcs: present,
-      location: state.location || '',
-      tags: tags,
-      turn: state.turn || 0
-    };
-  }
-
+  /* 检索调试：返回打分明细（控制台用） */
   function explain(state, action, limit) {
     var cards = state.memoryEntries || [];
     var ctx = buildCtx(state, action);
+    var rf = recentFull();
 
     var out = cards.map(function (card) {
-      var s = 0;
       var why = [];
-
-      (card.npcs || []).forEach(function (n) {
-        if (ctx.npcs.indexOf(n) >= 0 || ctx.action.indexOf(n) >= 0) { s += 3; why.push('人物+' + n); }
-      });
-
-      if (card.location && card.location === ctx.location) { s += 2; why.push('地点'); }
-      else if (card.location && ctx.action.indexOf(card.location) >= 0) { s += 1.5; why.push('地点(提到)'); }
-
-      (card.tags || []).forEach(function (t) {
-        if (ctx.tags.indexOf(t) >= 0 || ctx.action.indexOf(t) >= 0) { s += 2; why.push('标签+' + t); }
-      });
-
-      var imp = card.importance || 2;
-      s += imp * 1.5;
-      why.push('重要度' + imp);
-
-      var age = Math.max(0, ctx.turn - (card.turn || 0));
-      var decay = Math.max(0, 20 - age / 40);
-      s += decay * (0.5 + imp / 10);
-      if (decay > 0) why.push('新近');
-
-      s += (card.hits || 0) * 0.8;
-      if (card.hits) why.push('被想起' + card.hits);
-
+      var score = scoreCard(card, ctx, why);
       var len = (card.text || '').length || 60;
-      return { card: card, raw: s, score: s / (0.7 + len / 400), why: why, len: len };
+      return {
+        card: card,
+        score: score,
+        raw: score * (0.7 + len / 400),
+        why: why,
+        len: len,
+        inWindow: (card.turn || 0) > ctx.turn - rf
+      };
     });
 
     out.sort(function (a, b) { return b.score - a.score; });
@@ -4998,6 +5073,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
   function npcMemoryBlock(state, action, budget) {
     var rel = state.relations || {};
     var act = String(action || '');
+    var cap = budget || 8000;
 
     var names = Object.keys(rel).filter(function (n) {
       var p = rel[n];
@@ -5007,57 +5083,244 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       return (state.turn - (p._lastSeenTurn || -999)) < 20;
     });
 
+    /* 在场 / 被提到的人优先 */
+    names.sort(function (a, b) {
+      function sc(n) {
+        var p = rel[n] || {};
+        return (p.status === '在场' ? 2 : 0) + (act.indexOf(n) >= 0 ? 3 : 0);
+      }
+      return sc(b) - sc(a);
+    });
+
     var out = '';
     for (var i = 0; i < names.length; i++) {
       var n = names[i];
       var p = rel[n];
-      var core = (p._coreMemory || []).slice(-5);
-      var normal = (p.memory || []).slice(-5);
+      var core = (p._coreMemory || []).slice(-16);
+      var normal = (p.memory || []).slice(-8);
 
       if (!core.length && !normal.length) continue;
 
-      out += '【' + n + '】\n';
+      var part = '【' + n + '】\n';
       if (core.length) {
-        out += '· 关键记忆：\n';
+        part += '· 关键记忆：\n';
         core.forEach(function (m) {
-          out += '  ⚓ R' + m.turn + (m.aboutPlayer ? ' [关于你] ' : ' ') + m.event + '\n';
+          part += '  ⚓ R' + m.turn + (m.aboutPlayer ? ' [关于你] ' : ' ') + m.event +
+            (m.emotion ? '（情绪：' + m.emotion + '）' : '') + '\n';
         });
       }
       if (normal.length) {
-        out += '· 近期记忆：\n';
+        part += '· 近期记忆：\n';
         normal.forEach(function (m) {
-          out += '  · R' + m.turn + ' ' + m.event + '\n';
+          part += '  · R' + m.turn + ' ' + m.event +
+            (m.emotion ? '（情绪：' + m.emotion + '）' : '') + '\n';
         });
       }
       if (p._secretsKnown && p._secretsKnown.length) {
-        out += '· 知道你的秘密：' + p._secretsKnown.join('、') + '\n';
+        part += '· 知道你的秘密：' + p._secretsKnown.join('、') + '\n';
       }
       if (p._promises && p._promises.length) {
-        out += '· 承诺：' + p._promises.map(function (x) {
+        part += '· 承诺：' + p._promises.map(function (x) {
           return x.text + (x.status === 'active' ? '（进行中）' : '（已了结）');
         }).join('、') + '\n';
       }
+
+      if (out.length + part.length > cap) break;
+      out += part;
     }
     return out.trim();
   }
 
+  /* ============================================================
+     六之二、AI 剧情回顾
+     ------------------------------------------------------------
+     最近 recentFull() 轮给原文；滑出窗口的旧回合每 10 轮压成一条
+     「剧情回顾」。优先由 AI 写（保留人物、因果、伏笔），
+     没配 API / 生成失败时用机械摘要兜底。
+     ============================================================ */
+  function recapStep() {
+    return (JJK.LIMITS && JJK.LIMITS.recapStep) || 10;
+  }
+
+  function dueRecap(state, force) {
+    var s = state.summaries || {};
+    var from = (Number(s.recapTo) || 0) + 1;
+    var target = (state.turn || 0) - recentFull();
+    if (target < from) return null;
+
+    /* 失败后冷却 5 轮，避免每轮都打一次失败请求 */
+    if (!force && s.recapFailTurn && (state.turn - s.recapFailTurn) < 5) return null;
+
+
+    /* 自动整理：攒够一整块（10 轮）再压，避免每轮都为 1 回合打一次请求；
+       手动「整理旧回合」可以随时先把剩下的压缩掉。 */
+    var step = recapStep();
+    if (!force && (target - from + 1) < step) return null;
+
+    var to = Math.min(target, from + step - 1);
+    var cards = (state.memoryEntries || []).filter(function (c) {
+      return c.turn >= from && c.turn <= to;
+    });
+    return { from: from, to: to, cards: cards };
+  }
+
+  function buildRecapMessages(state, range) {
+    var name = (state.meta && state.meta.name) || '玩家';
+    var lines = [];
+    for (var i = 0; i < range.cards.length; i++) {
+      var c = range.cards[i];
+      var t = String(c.text || '').replace(/\s+/g, ' ').trim();
+      if (!t) t = (c.events || []).join('；');
+      lines.push('【R' + c.turn + '｜' + (c.period || '') + ' ' + (c.clock || '') + '｜' + (c.location || '') + '】' +
+        t.slice(0, 1600));
+    }
+
+    var sys = '你是《咒术回战》文字冒险的记录整理员。把玩家给出的回合记录压成一段连贯、详尽的「剧情回顾」。' +
+      '要求：① 用第三人称，以玩家角色「' + name + '」为主语；' +
+      '② 500–900 字，按时间顺序，写清每一段发生了什么：玩家做了什么选择、遇到谁、说了什么关键台词、结果如何；' +
+      '③ 保留人物关系与态度变化、承诺、仇怨、伏笔、未解之谜、地点时间、物品与咒具的得失；' +
+      '④ 不编造原文没有的内容，不写评价；' +
+      '⑤ 只输出 JSON：{"summary":"……"}，不要 markdown 代码块，不要多余文字。';
+
+    var usr = '请总结 R' + range.from + '–R' + range.to + ' 的剧情：\n\n' + lines.join('\n');
+    return [{ role: 'system', content: sys }, { role: 'user', content: usr }];
+  }
+
+  function parseRecap(raw) {
+    var text = String(raw || '').trim();
+    if (!text) return '';
+
+    try {
+      var pr = JJK.parseJSONLoose ? JJK.parseJSONLoose(text) : null;
+      if (pr && pr.ok && pr.data) {
+        var v = pr.data.summary || pr.data.text || '';
+        if (typeof v === 'string' && v.trim()) return v.trim().slice(0, 3000);
+      }
+    } catch (e) { /* 继续兜底 */ }
+
+    text = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '').trim();
+    if (text.length >= 20 && text.length <= 3000 && text.indexOf('{"') !== 0 && text.indexOf('{') !== 0) {
+      return text;
+    }
+    return '';
+  }
+
+  function callRecap(state, range) {
+    var msgs = buildRecapMessages(state, range);
+    var req = { maxTokens: 2600, temperature: 0.3, timeout: 120000 };
+
+    function once(list) {
+      return JJK.callAPI(list, req);
+    }
+
+    return once(msgs).catch(function (e) {
+      if (JJK.isSensitiveError && JJK.isSensitiveError(e)) {
+        return once(JJK.softenMessages(msgs));
+      }
+      throw e;
+    }).then(parseRecap).then(function (text) {
+      if (!text) throw new Error('BAD_RECAP');
+      return text;
+    });
+  }
+
+  function summarize(state, opts) {
+    opts = opts || {};
+    if (!state.summaries) state.summaries = {};
+    var s = state.summaries;
+    if (!Array.isArray(s.recaps)) s.recaps = [];
+
+    if (!JJK.callAPI) return Promise.resolve(null);
+
+    var range = dueRecap(state, !!opts.force);
+    if (!range) return Promise.resolve(null);
+
+    if (!range.cards.length) {
+      s.recapTo = range.to;
+      return Promise.resolve(null);
+    }
+
+    return callRecap(state, range).then(function (text) {
+      s.recaps.push({
+        from: range.from,
+        to: range.to,
+        turn: state.turn,
+        text: text,
+        source: 'ai'
+      });
+      if (s.recaps.length > 300) s.recaps.splice(0, s.recaps.length - 300);
+      s.recapTo = range.to;
+      s.recapFailTurn = 0;
+      return s.recaps[s.recaps.length - 1];
+    }).catch(function (e) {
+      s.recapFailTurn = state.turn;
+      throw e;
+    });
+  }
+
+  /* 连续整理：手动「整理旧回合」可一次补多段；自动时旧档追平也用。
+     返回 Promise<{ recaps: [...], error: Error|null }> —— 不因中途失败丢掉已成功的段。 */
+  function summarizeMany(state, opts) {
+    opts = opts || {};
+    var max = opts.max || 3;
+    var out = [];
+
+    function step() {
+      return summarize(state, opts).then(function (rec) {
+        if (!rec) return { recaps: out, error: null };
+        out.push(rec);
+        if (out.length >= max) return { recaps: out, error: null };
+        if (!dueRecap(state, !!opts.force)) return { recaps: out, error: null };
+        return step();
+      }).catch(function (e) {
+        return { recaps: out, error: e };
+      });
+    }
+
+    return step();
+  }
+
   function summaryBlock(state) {
     var s = state.summaries || {};
-    var out = '';
+    var out = [];
+    var covered = Number(s.recapTo) || 0;
+    var recaps = s.recaps || [];
+    var olderThan = (state.turn || 0) - recentFull();   /* 只有滑出原文窗口的旧回合才回顾 */
 
-    if (s.long && s.long.length) {
-      var L = s.long[s.long.length - 1];
-      out += '【长期回顾 R' + L.from + '–R' + L.to + '】' + L.text + '\n';
+    /* AI 写的剧情回顾：按时间顺序；只显示已经滑出最近 N 轮窗口的部分 */
+    var use = recaps.filter(function (r) { return (r.to || 0) <= olderThan; });
+    if (use.length) {
+      out.push('【剧情回顾】（更早的回合由 AI 整理）');
+      for (var i = 0; i < use.length; i++) {
+        out.push('· R' + use[i].from + '–R' + use[i].to + '：' + use[i].text);
+      }
     }
-    if (s.mid && s.mid.length) {
-      var M = s.mid[s.mid.length - 1];
-      out += '【中期回顾 R' + M.from + '–R' + M.to + '】' + M.text + '\n';
-    }
+
+    /* 机械摘要：只补还没被 AI 回顾覆盖的区间，且同样不能和最近原文窗口重复。
+       short 每 10 轮一条 —— 展示所有尚未被回顾覆盖的 short，避免只看到最后一条。 */
+    var shownMech = 0;
     if (s.short && s.short.length) {
-      var S = s.short[s.short.length - 1];
-      out += '【较早回顾 R' + S.from + '–R' + S.to + '】' + S.text + '\n';
+      for (var k = 0; k < s.short.length; k++) {
+        var S = s.short[k];
+        if ((S.to || 0) <= covered) continue;
+        if ((S.from || 0) > olderThan) continue;
+        if (shownMech >= 24) break;
+        out.push('【较早回顾 R' + S.from + '–R' + S.to + '】' + S.text);
+        shownMech++;
+      }
     }
-    return out.trim();
+    if (!shownMech) {
+      if (s.mid && s.mid.length) {
+        var M = s.mid[s.mid.length - 1];
+        if (M.to > covered && M.to <= olderThan) out.push('【中期回顾 R' + M.from + '–R' + M.to + '】' + M.text);
+      }
+      if (s.long && s.long.length) {
+        var L = s.long[s.long.length - 1];
+        if (L.to > covered && L.to <= olderThan) out.push('【长期回顾 R' + L.from + '–R' + L.to + '】' + L.text);
+      }
+    }
+
+    return out.join('\n').trim();
   }
 
   /* 最近 N 轮：给全文，不给摘要 */
@@ -5088,6 +5351,8 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       short: (s.short || []).length,
       mid: (s.mid || []).length,
       long: (s.long || []).length,
+      recaps: (s.recaps || []).length,
+      recapTo: Number(s.recapTo) || 0,
       turn: state.turn || 0
     };
   }
@@ -5101,6 +5366,11 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     compact: compact,
     recall: recall,
     explain: explain,
+    keywordsOf: keywordsOf,
+    recentFull: recentFull,
+    dueRecap: dueRecap,
+    summarize: summarize,
+    summarizeMany: summarizeMany,
     npcMemoryBlock: npcMemoryBlock,
     summaryBlock: summaryBlock,
     recentBlock: recentBlock,
@@ -5208,7 +5478,8 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       '    "addEvent": [{ "type": "寻常事/八卦/大事", "desc": "发生了什么" }]',
       '  },',
       '  "npcUpdates": [{ "name": "人名", "status": "在场/离场", "location": "当前位置", "relation": "与玩家关系", "grade": "评级，只升不降", "domain": "学会的领域", "action": "正在做什么", "thought": "内心一句", "favVal": 40 }],',
-      '  "memoryEntry": { "period": "", "location": "", "npcs": [""], "events": ["一句话"], "importance": 3 }',
+      '  "memoryEntry": { "period": "二〇一八年 · 四月", "clock": "09:30", "location": "涩谷 · 十字路口", "type": "日常/战斗/调查/交谈", "npcs": ["在场或相关的人名"], "items": ["涉及的道具、咒具、物品"], "tags": ["3–5 个检索关键词：人名、地名、术式名、事件、物品"], "events": ["这一轮发生的事，一句一条，最多 4 条"], "importance": 3 },',
+      '  "npcMemory": [{ "name": "人名", "event": "这个 NPC 记住了什么：关于玩家的一句话，或他目睹的事", "aboutPlayer": true, "importance": 3, "emotion": "警惕/信任/厌恶/好奇" }],',
       '}',
       '',
       '补充规则：',
@@ -5219,6 +5490,8 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       '- npcUpdates 只能更新已有档案的人；新人物用 addRelation。',
       '- 好感只给 favVal（0-100 的数字），标签由前端按数值算，你不要写 fav。单轮最多 ±5，超出会被截断。',
       '- importance：1 日常，2 普通，3 重要，4 转折，5 里程碑。',
+      '- memoryEntry 必填：events 写「发生了什么」，tags 写别人以后想查会用的词。这是以后检索旧事的唯一索引，漏了会想不起来。',
+      '- npcMemory：这一轮有在场 NPC 就写 1–3 条（谁记住了什么、对玩家的看法有没有变）。aboutPlayer=true 记的是他对你的印象，importance 4–5 的会进入永久核心记忆；没有变化就不写。',
       '- narrative 必填且不能为空。'
     ].join('\n');
   }
@@ -5245,23 +5518,50 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     return out.join('\n');
   }
 
-  /* 当前事实：每个 entity+key 只取最后一次的值 */
+  /* 当前事实：每个 entity+key 只取最后一次的值
+     —— 玩家第一、在场人物第二，其余按最近变更排序；同一实体合并成一行 */
   function factsBlock(state, limit) {
     var facts = state.facts || [];
     if (!facts.length) return '';
 
-    var latest = {}, order = [];
+    var latest = {};
     for (var i = 0; i < facts.length; i++) {
       var f = facts[i];
-      var k = f.entity + '|' + f.key;
-      if (!latest[k]) order.push(k);
-      latest[k] = f;
+      latest[f.entity + '|' + f.key] = f;
     }
 
+    var groups = {};
+    Object.keys(latest).forEach(function (k) {
+      var x = latest[k];
+      (groups[x.entity] = groups[x.entity] || []).push(x);
+    });
+
+    var present = {};
+    Object.keys(state.relations || {}).forEach(function (n) {
+      if (state.relations[n] && state.relations[n].status === '在场') present[n] = 1;
+    });
+
+    function lastTurn(list) {
+      var t = 0;
+      for (var i = 0; i < list.length; i++) t = Math.max(t, list[i].turn || 0);
+      return t;
+    }
+
+    var order = Object.keys(groups).sort(function (a, b) {
+      var ra = a === '玩家' ? 0 : (present[a] ? 1 : 2);
+      var rb = b === '玩家' ? 0 : (present[b] ? 1 : 2);
+      if (ra !== rb) return ra - rb;
+      return lastTurn(groups[b]) - lastTurn(groups[a]);
+    });
+
     var lines = [];
-    for (var j = 0; j < order.length && lines.length < (limit || 60); j++) {
-      var x = latest[order[j]];
-      lines.push('· ' + x.entity + '｜' + x.key + '：' + x.value + '（' + (x.since || '') + '）');
+    var maxLines = limit || 60;
+    for (var j = 0; j < order.length && lines.length < maxLines; j++) {
+      var n = order[j];
+      var list = groups[n].slice().sort(function (a, b) { return (a.turn || 0) - (b.turn || 0); });
+      lines.push('· ' + n + '｜' + list.map(function (x) {
+        return x.key + '：' + x.value + '（R' + (x.turn || 0) + '）';
+      }).join('；'));
     }
     return lines.join('\n');
   }
@@ -5402,9 +5702,10 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     try { fl = flagsOf(state); } catch (e) { fl = ''; }
     push('flags', 90, fl ? '【状态标记】（必须遵守）\n' + fl : '');
 
-    /* ---------- 最近 30 轮原文（可变，但优先级最高） ---------- */
+    /* ---------- 最近 N 轮原文（N 与记忆窗口共用 LIMITS.recentFull） ---------- */
+    var nRecent = (JJK.LIMITS && JJK.LIMITS.recentFull) || 30;
     var recent = '';
-    try { recent = JJK.Memory.recentBlock(state, (JJK.LIMITS && JJK.LIMITS.recentFull) || 30); } catch (e) { recent = ''; }
+    try { recent = JJK.Memory.recentBlock(state, nRecent); } catch (e) { recent = ''; }
 
     if (!recent) {
       var log = state.log || [];
@@ -5413,21 +5714,21 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
         return '［' + t + '］' + String(e.text || '').replace(/[ \t]+/g, ' ');
       }).join('\n');
     }
-    push('recent', 85, recent ? '【最近 30 轮（原文）】\n' + recent : '【最近 30 轮（原文）】\n（刚刚开始）');
+    push('recent', 85, recent ? '【最近 ' + nRecent + ' 轮（原文）】\n' + recent : '【最近 ' + nRecent + ' 轮（原文）】\n（刚刚开始）');
 
     /* ---------- 人物记忆 ---------- */
     var npcMem = '';
-    try { npcMem = JJK.Memory.npcMemoryBlock(state, action, 3000); } catch (e) { npcMem = ''; }
+    try { npcMem = JJK.Memory.npcMemoryBlock(state, action, 8000); } catch (e) { npcMem = ''; }
     push('npc', 60, npcMem ? '【人物记忆】\n' + npcMem : '');
 
-    /* ---------- 摘要层 ---------- */
+    /* ---------- 摘要层 + AI 剧情回顾 ---------- */
     var sum = '';
     try { sum = JJK.Memory.summaryBlock(state); } catch (e) { sum = ''; }
     push('sum', 50, sum ? '【回顾】\n' + sum : '');
 
-    /* ---------- 相关旧事 ---------- */
+    /* ---------- 相关旧事（自动检索，无需玩家操作） ---------- */
     var recall = '';
-    try { recall = JJK.Memory.recall(state, action, 30000); } catch (e) { recall = ''; }
+    try { recall = JJK.Memory.recall(state, action, 50000, 40); } catch (e) { recall = ''; }
     push('recall', 40, recall ? '【相关旧事】\n' + recall : '');
 
     /* ---------- 组装 + 裁剪 ---------- */
@@ -5513,12 +5814,17 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     };
   }
 
-  function bodyOf(cfg, messages, stream) {
+  function bodyOf(cfg, messages, stream, opts) {
+    opts = opts || {};
+    var temp = opts.temperature !== undefined ? Number(opts.temperature)
+      : (cfg.temperature === undefined ? 0.7 : Number(cfg.temperature));
+    var maxTokens = Number(opts.maxTokens) || Number(cfg.maxTokens) || 3000;
+
     var b = {
       model: cfg.model,
       messages: messages,
-      temperature: (cfg.temperature === undefined ? 0.7 : Number(cfg.temperature)),
-      max_tokens: Number(cfg.maxTokens) || 3000
+      temperature: temp,
+      max_tokens: maxTokens
     };
     if (stream) b.stream = true;
     return JSON.stringify(b);
@@ -5675,7 +5981,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     try { url = buildUrl(cfg); } catch (e) { return Promise.reject(e); }
 
     var stream = !!opts.onDelta;
-    var body = bodyOf(cfg, messages, stream);
+    var body = bodyOf(cfg, messages, stream, opts);
 
     function once() {
       return stream
@@ -6505,6 +6811,10 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     if (state.meta && state.meta.identity) {
       JJK.Memory.addFact(state, '玩家', '身份', state.meta.identity, state.turn);
     }
+    if (state.domain) JJK.Memory.addFact(state, '玩家', '领域', state.domain, state.turn);
+    if (state.innate && state.innate.name && state.innate.awakened) {
+      JJK.Memory.addFact(state, '玩家', '生得术式', state.innate.name, state.turn);
+    }
 
     var relAll = state.relations || {};
     Object.keys(relAll).forEach(function (n) {
@@ -6512,6 +6822,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       if (!p) return;
       JJK.Memory.addFact(state, n, '评级', p.grade, state.turn);
       JJK.Memory.addFact(state, n, '状态', p.status, state.turn);
+      if (p.relation) JJK.Memory.addFact(state, n, '关系', p.relation, state.turn);
       if (typeof p.favVal === 'number') {
         JJK.Memory.addFact(state, n, '好感', p.favVal, state.turn);
       }
@@ -6899,17 +7210,22 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     s.summaries.long = arr(s.summaries.long);
 
     s.memoryEntries = arr(s.memoryEntries).filter(function (c) { return c && (c.text || c.events); }).map(function (c) {
+      var ct = n(c.turn, 0);
       return {
-        turn: n(c.turn, 0),
+        id: str(c.id, 'm' + ct),
+        turn: ct,
         period: str(c.period, ''),
         clock: str(c.clock, ''),
         location: str(c.location, ''),
         npcs: arr(c.npcs),
+        items: arr(c.items),
         events: arr(c.events),
         importance: Math.max(1, Math.min(5, Math.round(n(c.importance, 3)))),
         type: str(c.type, '日常'),
         tags: arr(c.tags),
-        text: str(c.text, '')
+        text: str(c.text, ''),
+        source: str(c.source, 'auto'),
+        hits: Math.max(0, Math.round(n(c.hits, 0)))
       };
     });
 
@@ -7302,6 +7618,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
         add('事实', st.facts);
         add('人物记忆', st.npcMemory);
         add('摘要 短/中/长', st.short + ' / ' + st.mid + ' / ' + st.long);
+        add('AI 剧情回顾', st.recaps + ' 条（已覆盖到 R' + (st.recapTo || 0) + '）');
         add('日志条数', (s.log || []).length);
         add('最近事件', (s.memoryEntries || []).slice(-1).map(function (c) {
           return 'R' + c.turn + ' ' + (c.events || []).join('；');
@@ -8877,7 +9194,11 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     /* 战力评估 */
     try {
       var pw = JJK.powerScore(state);
-      setText('sPower', pw.score);
+      var shown = pw.score >= 10000 ? (pw.score / 10000).toFixed(1) + '万' : String(pw.score);
+      if (pw.pct > 0) shown += '（+' + pw.pct + '%）';
+      setText('sPower', shown);
+      var pl = document.querySelector('.power-line');
+      if (pl) pl.title = '基础 ' + pw.base + '（评级 ' + (state.grade || '无') + '）；术式 +' + pw.tech + '，咒具 +' + pw.equip + '，领域 +' + pw.domain;
     } catch (e) { /* 忽略 */ }
 
     /* HP / MP：上限各按自己的评级算 */
@@ -9679,15 +10000,20 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
      4.11 记忆面板
      ============================================================ */
   var MEM_TAB = 'cards';
+  var MEM_EXPANDED = {};
 
   function memCardsHtml() {
-    var cards = (state.memoryEntries || []).slice().reverse();
+    var all = state.memoryEntries || [];
+    var cards = all.slice().reverse();
     if (!cards.length) return '<p class="item-empty">还没有发生过什么</p>';
 
-    var h = '';
+    var h = '<p class="mem-count">共 ' + all.length + ' 张事件卡（显示最近 ' + Math.min(60, all.length) + ' 张）</p>';
     for (var i = 0; i < cards.length && i < 60; i++) {
       var c = cards[i];
+      var cid = c.id || ('m' + c.turn);
+      var open = !!MEM_EXPANDED[cid];
       var typeCls = c.type === '战斗' ? ' fight' : (c.type === '调查' ? ' info' : '');
+      var hasText = !!(c.text && String(c.text).trim());
 
       h += '<div class="mem-card">' +
         '<div class="mem-top"><b>R' + (c.turn || 0) + '</b>' +
@@ -9698,6 +10024,8 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
         '<ul class="mem-events">' +
           (c.events || []).map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') +
         '</ul>' +
+        (hasText ? '<button class="mem-more" data-mem="' + esc(cid) + '">' + (open ? '收起原文' : '看原文') + '</button>' +
+          (open ? '<p class="mem-text">' + esc(c.text) + '</p>' : '') : '') +
         ((c.npcs && c.npcs.length) ? '<div class="mem-chips">' + c.npcs.map(function (n) {
           return '<button class="mem-chip" data-bond="' + esc(n) + '">' + esc(n) + '</button>';
         }).join('') + '</div>' : '') +
@@ -9747,20 +10075,56 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
   function memSumHtml() {
     var s = state.summaries || {};
     var h = '';
+    var recaps = s.recaps || [];
+    var covered = Number(s.recapTo) || 0;
+    var rf = (JJK.LIMITS && JJK.LIMITS.recentFull) || 60;
+
+    h += '<div class="sum-head"><span>最近 ' + rf + ' 轮保留原文；更早的回合由 AI 整理成剧情回顾</span>' +
+      '<button class="mini-btn" data-recap="1" type="button">整理旧回合</button></div>';
+
+    if (recaps.length) {
+      for (var i = recaps.length - 1; i >= 0; i--) {
+        var r = recaps[i];
+        h += '<div class="sum-block"><div class="sum-top"><b>剧情回顾</b>' +
+          '<span>R' + (r.from || 0) + '–R' + (r.to || 0) + '</span></div>' +
+          '<p>' + esc(r.text) + '</p></div>';
+      }
+    }
 
     function block(title, list) {
       if (!list || !list.length) return '';
       var last = list[list.length - 1];
-      return '<div class="sum-block"><div class="sum-top"><b>' + title + '</b>' +
+      if (last.to <= covered) return '';    /* 已被 AI 回顾覆盖 */
+      return '<div class="sum-block"><div class="sum-top"><b>' + title + '（机械摘要）</b>' +
         '<span>R' + (last.from || 0) + '–R' + (last.to || 0) + '</span></div>' +
         '<p>' + esc(last.text) + '</p></div>';
     }
 
-    h += block('长期回顾', s.long);
-    h += block('中期回顾', s.mid);
-    h += block('最近一轮', s.short);
+    /* 机械兜底：显示所有还没被 AI 回顾覆盖的短摘要 */
+    var mech = '';
+    if (s.short && s.short.length) {
+      var shown = 0;
+      for (var k = 0; k < s.short.length; k++) {
+        var S = s.short[k];
+        if ((S.to || 0) <= covered) continue;
+        if (shown >= 30) break;
+        mech += '<div class="sum-block"><div class="sum-top"><b>较早回顾（机械摘要）</b>' +
+          '<span>R' + (S.from || 0) + '–R' + (S.to || 0) + '</span></div>' +
+          '<p>' + esc(S.text) + '</p></div>';
+        shown++;
+      }
+    }
+    if (!mech) {
+      mech += block('长期回顾', s.long);
+      mech += block('中期回顾', s.mid);
+    }
+    h += mech;
 
-    return h || '<p class="item-empty">还没有摘要（每轮会自动生成）</p>';
+    if (!recaps.length && !(s.short && s.short.length) && !(s.mid && s.mid.length) && !(s.long && s.long.length)) {
+      h += '<p class="item-empty">还没有摘要：滑出最近 ' + rf + ' 轮的旧回合会自动整理；也可以点上面的「整理旧回合」。</p>';
+    }
+
+    return h;
   }
 
   function renderMemory() {
@@ -9786,6 +10150,16 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
           for (var i = 0; i < tabs.length; i++) {
             tabs[i].classList.toggle('on', tabs[i] === el);
           }
+          renderMemory();
+          return;
+        }
+        if (el.getAttribute && el.getAttribute('data-recap') !== null) {
+          if (JJK.Game && JJK.Game.recapNow) JJK.Game.recapNow(true);
+          return;
+        }
+        if (el.getAttribute && el.getAttribute('data-mem') !== null) {
+          var mid = el.getAttribute('data-mem');
+          MEM_EXPANDED[mid] = !MEM_EXPANDED[mid];
           renderMemory();
           return;
         }
@@ -9843,6 +10217,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
   var Panel = {
       openNet: openNet,
       openQuest: openQuest,
+      renderMemory: renderMemory,
     init: function (s, o) {
       state = s;
       opts = o || {};
@@ -10067,6 +10442,63 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     },
 
     /* ============================================================
+       记忆整理（AI 剧情回顾）
+       ------------------------------------------------------------
+       最近 recentFull 轮给原文；滑出窗口的旧回合每 10 轮让 AI 压成
+       一条剧情回顾。后台静默跑，失败不影响本回合，也不弹错误。
+       ============================================================ */
+    maybeRecap: function () {
+      var self = this;
+      if (this._recapBusy || !this.state) return;
+      if (!this.hasAPI()) return;
+      if (!JJK.Memory || !JJK.Memory.summarizeMany) return;
+
+      this._recapBusy = true;
+      JJK.Memory.summarizeMany(this.state, { max: 3 }).then(function (res) {
+        self._recapBusy = false;
+        if (!res || (!res.recaps.length && !res.error)) return;
+        self.persist();
+        if (JJK.Panel && JJK.Panel.renderMemory) JJK.Panel.renderMemory();
+      }).catch(function () {
+        self._recapBusy = false;
+        self.persist();
+      });
+    },
+
+    /* 手动整理（记忆面板的「整理」按钮）：一次最多补 20 段旧回合 */
+    recapNow: function (force) {
+      var self = this;
+      if (this._recapBusy) { JJK.UI.toast('记忆正在整理中…'); return; }
+      if (!this.hasAPI()) { JJK.UI.toast('先配置 API'); return; }
+      if (!JJK.Memory || !JJK.Memory.summarizeMany) return;
+
+      var due = JJK.Memory.dueRecap(this.state, !!force);
+      if (!due) { JJK.UI.toast('没有需要整理的旧回合'); return; }
+
+      this._recapBusy = true;
+      JJK.UI.toast('正在整理 R' + due.from + ' 起的旧回合…');
+
+      JJK.Memory.summarizeMany(this.state, { force: !!force, max: 20 }).then(function (res) {
+        self._recapBusy = false;
+        var got = (res && res.recaps) || [];
+        if (got.length) {
+          self.persist();
+          if (JJK.Panel && JJK.Panel.renderMemory) JJK.Panel.renderMemory();
+          var a = got[0], b = got[got.length - 1];
+          JJK.UI.toast('已整理 ' + got.length + ' 段：R' + a.from + '–R' + b.to + (res.error ? '（后面失败，可再试）' : ''));
+        } else if (res && res.error) {
+          self.persist();
+          JJK.UI.toast('记忆整理失败（不影响游戏），稍后再试');
+        } else {
+          JJK.UI.toast('没有需要整理的旧回合');
+        }
+      }).catch(function () {
+        self._recapBusy = false;
+        JJK.UI.toast('记忆整理失败（不影响游戏），稍后再试');
+      });
+    },
+
+    /* ============================================================
        快照 / 回退（全部回退：状态 + 记忆 + 日志 + 事件）
        ============================================================ */
     snapshot: function () {
@@ -10194,6 +10626,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
         }
         self.persist();
         self.autosave(400);
+        self.maybeRecap();
       }).catch(function (e) {
         JJK.UI.hideStream();
         if (e && e.name === 'AbortError') {
