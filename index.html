@@ -2204,6 +2204,32 @@ html[data-theme="dark"] .bond-thought{
   font-size:10px;line-height:1.9;color:var(--ink-2);
   white-space:pre-wrap;
 }
+/* ============================================================
+   固定习得术式槽：黑闪（黑红）/ 反转术式（绿）
+   ============================================================ */
+.tech-tag.blackflash{
+  color:#c81e1e;
+  border-color:rgba(185,28,28,.45);
+  background:linear-gradient(100deg,rgba(0,0,0,.10),rgba(185,28,28,.16));
+  border-left:3px solid #14161c;
+}
+.tech-tag.reversal{
+  border-left:3px solid #0f9d63;
+}
+.tech-tag.locked{
+  opacity:.55;
+  border-style:dashed;
+  border-left-style:solid;
+  background:transparent;
+}
+.tech-tag .tech-badge{
+  font-style:normal;
+  margin-left:5px;
+  font-size:8px;
+  font-weight:500;
+  opacity:.8;
+}
+.tech-tag.learned .tech-badge{opacity:.65}
 </style>
 </head>
 <body>
@@ -2857,8 +2883,8 @@ html[data-theme="dark"] .bond-thought{
         <input id="cfgTemp" type="number" step="0.1" min="0" max="2" value="0.8">
       </div>
       <div>
-        <label for="cfgTokens">最大输出 tokens</label>
-        <input id="cfgTokens" type="number" step="100" min="300" max="8000" value="3000">
+        <label for="cfgTokens">最大输出 tokens（留空 = 不限制）</label>
+        <input id="cfgTokens" type="number" step="100" min="1" value="3000" placeholder="留空 = 不传 max_tokens，由模型自己定">
       </div>
     </div>
 
@@ -2996,6 +3022,15 @@ html[data-theme="dark"] .bond-thought{
     if (s.indexOf('六眼') >= 0 || s.indexOf('天与咒缚') >= 0) return 'constitution';
     return 'normal';
   };
+
+  /* ---- 两个固定可习得术式：始终占两个槽；学会后按颜色点亮 ----
+     黑闪：黑红 / 反转术式：绿色 */
+  JJK.FIXED_TECH = [
+    { name: '黑闪', kind: 'blackflash', match: '黑闪', cost: 20,
+      note: '咒力打击与物理打击在极短时间内重合时产生的黑红色闪光；触发后短暂强化咒力。' },
+    { name: '反转术式', kind: 'reversal', match: '反转', cost: 30,
+      note: '把咒力反转成正向能量，用于治疗伤口。' }
+  ];
 
   /* ---- 好感：数值 → 标签（标签永远由数值算，AI 只给数值） ---- */
   JJK.favLabel = function (v) {
@@ -3242,7 +3277,7 @@ html[data-theme="dark"] .bond-thought{
       /* 记忆：三层 */
       memoryEntries: [],   /* 经历层：事件卡 */
       facts: [],           /* 事实层：带时间戳的变更流水 */
-      summaries: { short: [], mid: [], long: [], recaps: [], recapTo: 0 },  /* 摘要层 + AI 剧情回顾 */
+      summaries: { short: [], mid: [], long: [], recaps: [], recapTo: 0, volumes: [] },  /* 摘要层 + 剧情回顾 + 编年史 */
 
       /* 读档接续 */
       lastScene: null,   /* { period, clock, location, narrative, npcsPresent, pendingAction } */
@@ -4503,6 +4538,26 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       ((state && state.period) || '') + ' ' +
       ((state && state.meta && state.meta.background) || '');
 
+    /* 让「在场/认识的人」「玩家自己的术式、任务」也能触发对应词条，
+       这样就算玩家这轮没提名，NPC 的人物设定也会被带进提示词，减少 OOC。 */
+    try {
+      var rel = (state && state.relations) || {};
+      Object.keys(rel).forEach(function (n) {
+        var p = rel[n] || {};
+        text += ' ' + n + (p.technique ? ' ' + p.technique : '') +
+          (p.domain ? ' ' + p.domain : '') + (p.identity ? ' ' + p.identity : '');
+      });
+    } catch (e) { /* 忽略 */ }
+
+    try {
+      if (state) {
+        text += ' ' + ((state.innate && state.innate.name) || '') + ' ' + (state.domain || '');
+        (state.techniques || []).forEach(function (t) { if (t && t.name) text += ' ' + t.name; });
+        (state.quests || []).forEach(function (q) { if (q && q.title) text += ' ' + q.title; });
+        if (state.factions) Object.keys(state.factions).forEach(function (n) { text += ' ' + n; });
+      }
+    } catch (e) { /* 忽略 */ }
+
     var always = {};
     for (var c = 0; c < CATS.length; c++) {
       if (CATS[c].always) always[CATS[c].id] = true;
@@ -5178,7 +5233,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     var sys = '你是《咒术回战》文字冒险的记录整理员。把玩家给出的回合记录压成一段连贯、详尽的「剧情回顾」。' +
       '要求：① 用第三人称，以玩家角色「' + name + '」为主语；' +
       '② 500–900 字，按时间顺序，写清每一段发生了什么：玩家做了什么选择、遇到谁、说了什么关键台词、结果如何；' +
-      '③ 保留人物关系与态度变化、承诺、仇怨、伏笔、未解之谜、地点时间、物品与咒具的得失；' +
+      '③ 保留人物关系与态度变化、NPC 的性格与说话口吻、承诺、仇怨、伏笔、未解之谜、地点时间、物品与咒具的得失；' +
       '④ 不编造原文没有的内容，不写评价；' +
       '⑤ 只输出 JSON：{"summary":"……"}，不要 markdown 代码块，不要多余文字。';
 
@@ -5248,7 +5303,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
         text: text,
         source: 'ai'
       });
-      if (s.recaps.length > 300) s.recaps.splice(0, s.recaps.length - 300);
+      /* 不在这里裁掉旧回顾：超过 300 条时由 rollupIfNeeded 压成编年史 */
       s.recapTo = range.to;
       s.recapFailTurn = 0;
       return s.recaps[s.recaps.length - 1];
@@ -5280,12 +5335,107 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     return step();
   }
 
+  /* ============================================================
+     六之三、编年史（卷）
+     ------------------------------------------------------------
+     recap 超过 300 条（约 3000 轮）时，把最旧的 100 条压成一卷
+     「编年史」，从 recaps 中移除。这样几千甚至上万轮之后，最早的
+     剧情仍然有据可查，而提示词不会被无限撑大。
+     ============================================================ */
+  var ROLLUP_KEEP = 300;
+  var ROLLUP_CHUNK = 100;
+  var ROLLUP_MAX = 60;
+
+  function buildVolumeMessages(state, group) {
+    var name = (state.meta && state.meta.name) || '玩家';
+    var lines = [];
+    for (var i = 0; i < group.length; i++) {
+      lines.push('· R' + group[i].from + '–R' + group[i].to + '：' + group[i].text);
+    }
+
+    var sys = '你是《咒术回战》文字冒险的档案管理员。把下面按时间排列的剧情回顾整理成一段「编年史」。' +
+      '要求：① 第三人称，以玩家角色「' + name + '」为主语；② 800–1400 字，覆盖整段，按时间顺序；' +
+      '③ 保留：重大事件与结果、人物关系的建立与变化、承诺与仇怨、关键伏笔与未解之谜、重要物品与咒具的得失、地点与时间推进；' +
+      '④ 不编造原文没有的内容，不写评价；⑤ 只输出 JSON：{"summary":"……"}，不要 markdown 代码块，不要多余文字。';
+
+    var usr = '请把 R' + group[0].from + '–R' + group[group.length - 1].to + ' 的回顾整理成一段编年史：\n\n' + lines.join('\n');
+    return [{ role: 'system', content: sys }, { role: 'user', content: usr }];
+  }
+
+  function callVolume(state, group) {
+    var msgs = buildVolumeMessages(state, group);
+    var req = { maxTokens: 3400, temperature: 0.3, timeout: 180000 };
+
+    function once(list) { return JJK.callAPI(list, req); }
+
+    return once(msgs).catch(function (e) {
+      if (JJK.isSensitiveError && JJK.isSensitiveError(e)) return once(JJK.softenMessages(msgs));
+      throw e;
+    }).then(parseRecap).then(function (text) {
+      if (!text) throw new Error('BAD_VOLUME');
+      return text;
+    });
+  }
+
+  function rollupIfNeeded(state) {
+    if (!state.summaries) return Promise.resolve(null);
+    var s = state.summaries;
+    if (!Array.isArray(s.volumes)) s.volumes = [];
+    if (!Array.isArray(s.recaps) || s.recaps.length <= ROLLUP_KEEP) return Promise.resolve(null);
+    if (!JJK.callAPI) return Promise.resolve(null);
+    if (s.rollupFailTurn && (state.turn - s.rollupFailTurn) < 5) return Promise.resolve(null);
+
+    var group = s.recaps.slice(0, ROLLUP_CHUNK);
+    if (!group.length) return Promise.resolve(null);
+
+    return callVolume(state, group).then(function (text) {
+      s.volumes.push({
+        from: group[0].from,
+        to: group[group.length - 1].to,
+        turn: state.turn,
+        text: text,
+        source: 'ai'
+      });
+      if (s.volumes.length > ROLLUP_MAX) s.volumes.splice(0, s.volumes.length - ROLLUP_MAX);
+      s.recaps.splice(0, ROLLUP_CHUNK);
+      s.rollupFailTurn = 0;
+      return s.volumes[s.volumes.length - 1];
+    }).catch(function (e) {
+      s.rollupFailTurn = state.turn;
+
+      /* 兜底：AI 连续失败、回顾越积越多时，机械压一卷（不丢内容，只是没那么精炼） */
+      if (s.recaps.length > 600) {
+        var secs = [];
+        for (var i = 0; i < group.length; i++) secs.push(group[i].text);
+        s.volumes.push({
+          from: group[0].from,
+          to: group[group.length - 1].to,
+          turn: state.turn,
+          text: ('（机械合并）' + secs.join('；')).slice(0, 4000),
+          source: 'mech'
+        });
+        if (s.volumes.length > ROLLUP_MAX) s.volumes.splice(0, s.volumes.length - ROLLUP_MAX);
+        s.recaps.splice(0, ROLLUP_CHUNK);
+      }
+      return null;
+    });
+  }
+
   function summaryBlock(state) {
     var s = state.summaries || {};
     var out = [];
     var covered = Number(s.recapTo) || 0;
     var recaps = s.recaps || [];
     var olderThan = (state.turn || 0) - recentFull();   /* 只有滑出原文窗口的旧回合才回顾 */
+
+    /* 编年史（卷）：最旧的回顾被压缩后的长期记忆 */
+    var vols = s.volumes || [];
+    if (vols.length) {
+      out.push('【编年史】（很久以前，按时间顺序）');
+      for (var v = 0; v < vols.length; v++) {
+        out.push('· R' + vols[v].from + '–R' + vols[v].to + '：' + vols[v].text);
+      }
+    }
 
     /* AI 写的剧情回顾：按时间顺序；只显示已经滑出最近 N 轮窗口的部分 */
     var use = recaps.filter(function (r) { return (r.to || 0) <= olderThan; });
@@ -5371,6 +5521,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     dueRecap: dueRecap,
     summarize: summarize,
     summarizeMany: summarizeMany,
+    rollupIfNeeded: rollupIfNeeded,
     npcMemoryBlock: npcMemoryBlock,
     summaryBlock: summaryBlock,
     recentBlock: recentBlock,
@@ -5419,6 +5570,14 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       ].join('\n');
     }
 
+    /* 未核实细节提醒：不要当成定论 */
+    var verify = '';
+    try {
+      if (JJK.WORLD_VERIFY && JJK.WORLD_VERIFY.length) {
+        verify = '━━ 未核实细节（不要当成原著定论，尽量模糊处理）━━\n· ' + JJK.WORLD_VERIFY.join('\n· ');
+      }
+    } catch (e) { verify = ''; }
+
     return [
       '你是《咒术回战》世界的文字冒险主持人（GM）。玩家只控制自己，你负责扮演世界的一切：场景、NPC、咒灵、战斗与后果。',
       '',
@@ -5453,6 +5612,16 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       '8. 玩家的【背景】是身份依据：可以是原著角色（虎杖悠仁、五条悟等），可以是虚构的世家旁支、孤儿、咒术师，甚至可以是咒灵。',
       '9. 若【背景】为空或写着「未填写」，你自行随机生成一个符合世界观的出身，并据此确定身份与术式，不要追问玩家。',
       '',
+      '━━ 人物一致性（防 OOC，硬要求） ━━',
+      '1. 写每个 NPC 之前，先想清楚：他的身份、立场、性格、说话腔调、对玩家当前的好感。同一个人前后必须一致。',
+      '2. 原著人物的性格与说话方式是硬设定：不要为了剧情方便把任何人写成另一种人。',
+      '   例：五条悟轻佻爱开玩笑但关键时刻可靠；七海建人冷淡务实、讲效率；钉崎野蔷薇直率火爆；伏黑惠沉默寡言；虎杖悠仁直球热血。不要所有角色都是一种腔调。',
+      '3. NPC 不会无条件服从玩家：不合理的要求要按人物立场拒绝、讨价还价或反击。好感高也会争吵，好感低也不会无脑害人。',
+      '4. 玩家只控制自己的人物：不替玩家说话、不替玩家做决定、不写玩家的内心独白。',
+      '5. 不确定某个角色是否会在场、是否知道某件事时，按「不在场 / 不知道」处理，不要强行安排。',
+      '6. 使用术式、领域、咒具、职级时要符合设定；不确定就模糊带过，不要临时编新规则。',
+      verify,
+      '',
       '━━ 文风 ━━',
       '第二人称「你」。日式轻小说笔法，重画面与呼吸感。每轮 200–450 字。',
       '台词单独成行，格式：名字：「台词」。不要替玩家决定心理与行动。',
@@ -5486,6 +5655,8 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       '- 综合评级由前端按五项算出，你不要输出 grade。',
       '- ratings 的五项只能按剧情合理升降，不能凭空跨级；hp/ce 不得超过当前评级上限。',
       '- techniqueAdd 只能追加「已觉醒术式的新用法」，不能凭空多出一条生得术式。',
+      '- 可后天获得的术式：黑闪、反转术式。不能一开始就给；玩家在剧情里通过训练、濒死领悟、实战摸索达成条件时，才用 techniqueAdd 授予（name 写「黑闪」或「反转术式」）。',
+      '- 学会黑闪 / 反转术式后，面板会自动按黑红色 / 绿色显示。',
       '- domain 只在一级以上填写；不足一级强行填写会被前端拦下。',
       '- npcUpdates 只能更新已有档案的人；新人物用 addRelation。',
       '- 好感只给 favVal（0-100 的数字），标签由前端按数值算，你不要写 fav。单轮最多 ±5，超出会被截断。',
@@ -5662,7 +5833,11 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
           '｜动作:' + (p.action || '沉默着') +
           '｜心声:' + (p.thought || '不可知') +
           '｜好感:' + JJK.favLabel(fv) + '(' + fv + '/100)' +
-          (npcBag ? '｜随身:' + npcBag : ''));
+          (npcBag ? '｜随身:' + npcBag : '') +
+          (p.personality ? '｜性格:' + p.personality : '') +
+          (p.technique ? '｜术式:' + p.technique : '') +
+          (p.background ? '｜背景:' + p.background : '') +
+          (p.appearance ? '｜外貌:' + p.appearance : ''));
       }
     });
     push('present', 90, '【在场人物】\n' + (present.length ? present.join('\n') : '（周围没有认识的人）'));
@@ -5818,14 +5993,19 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     opts = opts || {};
     var temp = opts.temperature !== undefined ? Number(opts.temperature)
       : (cfg.temperature === undefined ? 0.7 : Number(cfg.temperature));
-    var maxTokens = Number(opts.maxTokens) || Number(cfg.maxTokens) || 3000;
+
+    /* 单次调用可覆盖；否则用设置里的值。
+       设置填 0 / 留空 = 不限制：不传 max_tokens，由模型/接口自己决定上限。 */
+    var rawMax = (opts.maxTokens !== undefined && opts.maxTokens !== null && opts.maxTokens !== '')
+      ? opts.maxTokens : cfg.maxTokens;
+    var maxTokens = Number(rawMax);
 
     var b = {
       model: cfg.model,
       messages: messages,
-      temperature: temp,
-      max_tokens: maxTokens
+      temperature: temp
     };
+    if (isFinite(maxTokens) && maxTokens > 0) b.max_tokens = Math.round(maxTokens);
     if (stream) b.stream = true;
     return JSON.stringify(b);
   }
@@ -6448,7 +6628,18 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
         }
         if (dup) continue;
 
-        state.techniques.push({ name: tname, note: JJK.str(tech.note, 60), cost: Math.max(0, Math.round(num(tech.cost, 20))) });
+        var fixedDef = null;
+        (JJK.FIXED_TECH || []).forEach(function (f) {
+          if (!fixedDef && tname.indexOf(f.match || f.name) >= 0) fixedDef = f;
+        });
+
+        var entry = {
+          name: tname,
+          note: JJK.str(tech.note, 60) || (fixedDef ? fixedDef.note : ''),
+          cost: Math.max(0, Math.round(num(tech.cost, fixedDef ? fixedDef.cost : 20)))
+        };
+        if (fixedDef) entry.kind = fixedDef.kind;
+        state.techniques.push(entry);
       }
     }
 
@@ -7208,6 +7399,9 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     s.summaries.short = arr(s.summaries.short);
     s.summaries.mid = arr(s.summaries.mid);
     s.summaries.long = arr(s.summaries.long);
+    s.summaries.recaps = arr(s.summaries.recaps);
+    s.summaries.recapTo = Math.max(0, Math.round(n(s.summaries.recapTo, 0)));
+    s.summaries.volumes = arr(s.summaries.volumes);
 
     s.memoryEntries = arr(s.memoryEntries).filter(function (c) { return c && (c.text || c.events); }).map(function (c) {
       var ct = n(c.turn, 0);
@@ -7490,7 +7684,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       $('cfgKey').value = c.apiKey || '';
       $('cfgModel').value = c.model || '';
       $('cfgTemp').value = c.temperature;
-      $('cfgTokens').value = c.maxTokens;
+      $('cfgTokens').value = (c.maxTokens && Number(c.maxTokens) > 0) ? c.maxTokens : '';
       $('cfgProxy').value = c.proxy || 'none';
       if ($('cfgTheme')) $('cfgTheme').value = c.theme || 'light';
       if ($('cfgFullUrl')) $('cfgFullUrl').checked = !!c.fullUrl;
@@ -7619,6 +7813,7 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
         add('人物记忆', st.npcMemory);
         add('摘要 短/中/长', st.short + ' / ' + st.mid + ' / ' + st.long);
         add('AI 剧情回顾', st.recaps + ' 条（已覆盖到 R' + (st.recapTo || 0) + '）');
+        add('编年史（卷）', (st.volumes || 0) + ' 卷');
         add('日志条数', (s.log || []).length);
         add('最近事件', (s.memoryEntries || []).slice(-1).map(function (c) {
           return 'R' + c.turn + ' ' + (c.events || []).join('；');
@@ -8131,7 +8326,12 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
             apiKey: $('cfgKey').value.trim(),
             model: $('cfgModel').value.trim(),
             temperature: clamp(num($('cfgTemp').value, 0.8), 0, 2),
-            maxTokens: clamp(Math.round(num($('cfgTokens').value, 3000)), 300, 8000),
+            maxTokens: (function () {
+              var raw = String($('cfgTokens').value || '').trim();
+              if (!raw) return 0;                       /* 0 = 不限制：不传 max_tokens */
+              var v = Math.round(Number(raw));
+              return (isFinite(v) && v > 0) ? v : 0;
+            })(),
             proxy: $('cfgProxy').value,
             fullUrl: !!($('cfgFullUrl') && $('cfgFullUrl').checked),
             theme: $('cfgTheme') ? $('cfgTheme').value : 'light'
@@ -8457,7 +8657,21 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     '夏油杰': 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDABMNDxEPDBMREBEWFRMXHTAfHRsbHTsqLSMwRj5KSUU+RENNV29eTVJpU0NEYYRiaXN3fX59S12Jkoh5kW96fXj/2wBDARUWFh0ZHTkfHzl4UERQeHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHj/wAARCABIAEgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDCFVZG3yE9ugqwxwhPtTLFI5LyFJRmNmAbnFTHuXLsRgUpFdnFoWngf6kn6sakbQNOb/lgR9GNPnRPIzicUoruINDsITkQ7zkkbznFTXVjC9pLEkSLuUgYUCjnHyHDL9KsQNxtPbpU0Dk6RdW5PKOsg/PB/pVSI4kX3pvVErRluigUVkalB/uN9KhtcieLbkneMY+tT1e0GzZdWQXEbLtUyRhhjd6H9apOxMlc7FSFGWIAHc05J4mbargt6Cot0aY3DcewAyfypx2SkFopFP8AeIxUlk5OBk9qjSUuMrE2PUkf41IVDLtb5h3z3pjGXdhETA7s39MUCOKv4Xj1We2Tgu5AHrnkD88VSj/1qL3zWxrcTHXo9+F8zaMg5x2zU1rpcdzc3M9wSkhcoqL0DdyfbNaX0M7amdRSd8UVmaFRMbhnpkZrpFLi7iJYNhty45wDx/L+Vc1W1pcqyWuZZAhhYDef7tAHTR1KOlV4WyoqcGgZHbSGTeT2bj6VPUcUYiBAJOTmpKBHP65bNLeMyDLLCGX6hqsebHCkl0oDKy+YeO55H8xWjPEC3mkgbUYHPp1/pXPXU7/YLm3MRVInULJjG5c5Az3/APrUxdTLzzRTKKRRWqe3kiCPFcIzROQTsOCCKgopiOi0fU98jwycLnKH0HpW8rHsa4excC4IB5Kmugs74xgK+Sn6ikxo2jIV6qT6bRmnjJ6n8BUEcyuoZWBB7iori7CjYh+Y9SO1IBNUnxazRp1CHcfwrknuZpIlieVmjT7qk8Cujv8AEOkXTMfnZMe/WuWBzTEPFFNBooGQUtFFMkrBirEgkH2qQTyjpI350UVsZluzvZQ5V3JG0kZqBry4frM/0BxRRSsrhd2GGRmOWYk+5qaM/KOaKKJbBHcfRRRWJsf/2Q==',
     '乙骨忧太': 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDABMNDxEPDBMREBEWFRMXHTAfHRsbHTsqLSMwRj5KSUU+RENNV29eTVJpU0NEYYRiaXN3fX59S12Jkoh5kW96fXj/2wBDARUWFh0ZHTkfHzl4UERQeHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHj/wAARCABIAEgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDmaWkozUjFpaaDk89KeXA4UD8RTABThQo3DK9R1FOUUDsAFLtp6iniMkEgEgdTjpTHYiA5oqTbRQFijQaKVF3OBSIL1tbRiMNKAWbnBPStS3sIpolLIoXzAOnbBzUENpLcOShjVF+8WPNWIIGlRisfmBf4e2fcUjRIzzbCC9kjxjYailj2TMvbqK0L2GRGjleERvIACi9BiqTN5spYdOlV0HYmsLYXF3HETgMefpXSZSCMqiBY0B+UDtXPQQyMCyIx29So6VumRlhhMn3yBuzVo1gjn5VUyMyLtUnIHoKK1ZrKGSJngyrKM4JyCKKTQnGxyNKrbWDDtTadHE8rYRcn9BUHOjZt5BJCrjuOa3tPeNolVFKsAC3ykVz9jbvCmHweckCtuCeZhiKFFA5PYD8aOVmkWRa3dxQhIus2NwGOBnjmsixh8+4jizt3HGfStW60Y3cxm8/ErAFuMr7YqpHE+l6lEJSpHXI9DxVWK6m0DHbL5cQ2qP1oe2afDNJgYzwKR483AJGV7+hq0OOPTpVs2btsUvKkhtp0xubHGBnIoq5IfusOqsAaKQtXqedVe0kkTOP4dufxpkNkz8yHaPQda0oY0iTaigDv71CRyGnamzUAyOC3o3QVZuJ7OWIRvISOoEZrLgg81sDP5Z/lWpb2gjwVQbv7z9vwFUUmSQShAAkRjjAwC5xVe900X04n87yjt24K5q8sYB3SEu/qR0+gqOGVpfMbZtjBwhPU+9BaIreyvIIgi3aMo6Bo84qz+9VDuRcj0OQfpU2cCggbSCevUimUmN/5Z8DtwDRUdqjxxLHI24rxn1Hb9KKm5SOVU81as4TNJg/dHLUUUHKjajwihVAAHYVKDjvRRQWNUtOeCVi9e7fT2qQ/eRBgDriiigpD8/N9KRt+PkAJ7ZPA96KKYxsQZSQz7znrRRRUMtH/2Q==',
     '钉崎野蔷薇': 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDABMNDxEPDBMREBEWFRMXHTAfHRsbHTsqLSMwRj5KSUU+RENNV29eTVJpU0NEYYRiaXN3fX59S12Jkoh5kW96fXj/2wBDARUWFh0ZHTkfHzl4UERQeHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHj/wAARCABIAEgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwCxpfOlXJ9N38qu2jf8S+IY/gH8qoaUT/ZFyP8Ae/lVy0P+gx/7g/lWSLY+UkxR7OGAz+lVX3B5T280A/8AfNT7hhM9Ap/lVZmBMhY/Kz7sH6YqZNIcU2bOlyq0JBZQeByavSAbDnHSuaDDoBTxO6jAc4HY9KSraWsU6RoPBD8x9RjrUA0vzHVy+0YBAHJBpkUpYHBXPcVqRt+7X6VUEpK9jN6GPdQL9viidCWfJbHAb6f54orRuCBdW7Ec/MoP1H/1qKvlQrmHpJxo9z9G/lVy0/5B0R/2P6Vm6YSdIuMHH3v5Vo2UqfYraIjlo+opLQq1xk52LEex6/lVCeUl417feI9T2q5eOrQwbTnt+QqpJFGsJupIZJwpCCNW2jn171lJXkbR92JYsElu5dsXKj7z4+UfSrmq2qW8cbx8DGxvf3rRsY2js1XaEGMhV5x+NZE1xNdC5tHhkUxMB5hkyM59D/Sn7NJC59SKKT5hxkEc/WtQ3Xl7E25yBzmsSF2gRfOIjZkzg88GtSNIpVjlJzlAAd2OKunojKpuLPcCSW3x/wA9P6GioLxoozFtbLCQD72aKu5Jm6Yduk3OPRv5Vas5IVtoGaTBWMAjb/Ws+0fbpcwx1z/Kp7byBaRNI3JUcZ/pUjuTSsgjgCsSecjFamgsDDKPQg/p/wDWrHnLMgEUJGCD83U0uki9iuo5FGxWJypP3x6Y+tRb3rmqfu2Z1lQXzxx2krysFQDk1ELiKTbIcrtxkHtWXrUV7f4WLAhUbvLz8zHPX3+lWIdaRR31tcsV+4gEZ7rjNVnCyQxxhjhAB65ra0q3NvYqCvzMCzc9/SsC8tZbeVhyVBPIoitCZblaZfJdX2t95QOmOKKgnkdhGpYn5geaKdiSxYp5lq6fw5OR61YjhSHG1QMdfWq2nvthbJxz2qteXr+YUjO1R0xUqLk7IVzWVg5LO4jj7uTjP0qA3SXOrWsVo8iqoKlk4J7/AJcViNI7n5mJrpfC8CiymuNhMjMUUr94jjgHtWnIooFqy20CIR80u7cAf3hH41i3GozWWtrIXeQRcbGbPUc1vyOiNhvKQ91D7vzrktUkWXUJnQ5Uniop6ysaz+G50Nn4jSScxi1K7zkHdxn8qJdQmwdsaZPXNcqrMjBkYgjkEdq1LXW54yBMkco6biuGrRw7GTlcLiMzFT8iEddo+99aK3yEIAMaHPIwtFZWa6jMu10+SIfvimB8xA54965+V98jN6nNFFawJYgNdlpMy/8ACPRuqF9ilWVeCSD0oopz2HHcybm6dgS8HlRrzhI8AfU1iyMHlZs8E0UVNNa3NKj0sNzSZoorUxO2tJQ1rC+eSg/lRRRWLKP/2Q==',
+    '东堂葵': 'data:image/jpeg;base64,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',
+    '两面宿傩': 'data:image/jpeg;base64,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',
+    '胀相': 'data:image/jpeg;base64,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',
+    '七海建人': 'data:image/jpeg;base64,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',
+    '真人': 'data:image/jpeg;base64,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',
+    '九十九由基': 'data:image/jpeg;base64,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',
+
   };
+
+
+  /* 短名 / 常见叫法 → 同一张头像 */
+  JJK.AVATARS['宿傩'] = JJK.AVATARS['两面宿傩'];
+  JJK.AVATARS['五条'] = JJK.AVATARS['五条悟'];
+  JJK.AVATARS['七海'] = JJK.AVATARS['七海建人'];
+  JJK.AVATARS['东堂'] = JJK.AVATARS['东堂葵'];
 
 })(window);
 
@@ -9277,12 +9491,13 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       }
     }
 
-    /* 习得术式：后天学会的，按类上色 */
+    /* 习得术式：学会才会显示；没学会就只显示「尚未习得」
+       黑闪（黑红）/ 反转术式（绿）按名字自动上色 */
     var tech = $('sTech');
     if (tech) {
       var list = state.techniques || [];
       if (!list.length) {
-        tech.innerHTML = '<p class="tech-empty">尚未习得（反转术式 / 黑闪 / 极之番 需后天掌握）</p>';
+        tech.innerHTML = '<p class="tech-empty">尚未习得</p>';
       } else {
         var th = '';
         for (var t = 0; t < list.length; t++) {
@@ -10079,8 +10294,18 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
     var covered = Number(s.recapTo) || 0;
     var rf = (JJK.LIMITS && JJK.LIMITS.recentFull) || 60;
 
-    h += '<div class="sum-head"><span>最近 ' + rf + ' 轮保留原文；更早的回合由 AI 整理成剧情回顾</span>' +
+    h += '<div class="sum-head"><span>最近 ' + rf + ' 轮保留原文；更早 → 剧情回顾 → 编年史</span>' +
       '<button class="mini-btn" data-recap="1" type="button">整理旧回合</button></div>';
+
+    var vols = s.volumes || [];
+    if (vols.length) {
+      for (var vi = vols.length - 1; vi >= 0; vi--) {
+        var vv = vols[vi];
+        h += '<div class="sum-block"><div class="sum-top"><b>编年史</b>' +
+          '<span>R' + (vv.from || 0) + '–R' + (vv.to || 0) + '</span></div>' +
+          '<p>' + esc(vv.text) + '</p></div>';
+      }
+    }
 
     if (recaps.length) {
       for (var i = recaps.length - 1; i >= 0; i--) {
@@ -10455,10 +10680,12 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
 
       this._recapBusy = true;
       JJK.Memory.summarizeMany(this.state, { max: 3 }).then(function (res) {
-        self._recapBusy = false;
-        if (!res || (!res.recaps.length && !res.error)) return;
-        self.persist();
-        if (JJK.Panel && JJK.Panel.renderMemory) JJK.Panel.renderMemory();
+        return JJK.Memory.rollupIfNeeded(self.state).then(function (vol) {
+          self._recapBusy = false;
+          if (!vol && (!res || (!res.recaps.length && !res.error))) return;
+          self.persist();
+          if (JJK.Panel && JJK.Panel.renderMemory) JJK.Panel.renderMemory();
+        });
       }).catch(function () {
         self._recapBusy = false;
         self.persist();
@@ -10473,25 +10700,34 @@ window.JJK_WORLD = {"polys":[[[79.7,2.3],[81.7,2.7],[80.4,3.3],[85.3,3.5],[86.5,
       if (!JJK.Memory || !JJK.Memory.summarizeMany) return;
 
       var due = JJK.Memory.dueRecap(this.state, !!force);
-      if (!due) { JJK.UI.toast('没有需要整理的旧回合'); return; }
+      var hasRollup = ((this.state.summaries && this.state.summaries.recaps) || []).length > 300;
+      if (!due && !hasRollup) { JJK.UI.toast('没有需要整理的旧回合'); return; }
 
       this._recapBusy = true;
-      JJK.UI.toast('正在整理 R' + due.from + ' 起的旧回合…');
+      JJK.UI.toast('正在整理 R' + (due ? due.from : '…') + ' 起的旧回合…');
 
       JJK.Memory.summarizeMany(this.state, { force: !!force, max: 20 }).then(function (res) {
-        self._recapBusy = false;
-        var got = (res && res.recaps) || [];
-        if (got.length) {
-          self.persist();
-          if (JJK.Panel && JJK.Panel.renderMemory) JJK.Panel.renderMemory();
-          var a = got[0], b = got[got.length - 1];
-          JJK.UI.toast('已整理 ' + got.length + ' 段：R' + a.from + '–R' + b.to + (res.error ? '（后面失败，可再试）' : ''));
-        } else if (res && res.error) {
-          self.persist();
-          JJK.UI.toast('记忆整理失败（不影响游戏），稍后再试');
-        } else {
-          JJK.UI.toast('没有需要整理的旧回合');
-        }
+        return JJK.Memory.rollupIfNeeded(self.state).then(function (vol) {
+          self._recapBusy = false;
+          var got = (res && res.recaps) || [];
+          if (got.length || vol) {
+            self.persist();
+            if (JJK.Panel && JJK.Panel.renderMemory) JJK.Panel.renderMemory();
+            var msgs = [];
+            if (got.length) {
+              var a = got[0], b = got[got.length - 1];
+              msgs.push('已整理 ' + got.length + ' 段：R' + a.from + '–R' + b.to);
+            }
+            if (vol) msgs.push('已并成编年史 R' + vol.from + '–R' + vol.to);
+            if (res && res.error) msgs.push('后面失败，可再试');
+            JJK.UI.toast(msgs.join('；'));
+          } else if (res && res.error) {
+            self.persist();
+            JJK.UI.toast('记忆整理失败（不影响游戏），稍后再试');
+          } else {
+            JJK.UI.toast('没有需要整理的旧回合');
+          }
+        });
       }).catch(function () {
         self._recapBusy = false;
         JJK.UI.toast('记忆整理失败（不影响游戏），稍后再试');
